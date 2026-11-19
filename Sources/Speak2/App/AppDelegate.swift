@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreAudio
+import Speak2Kit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -10,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var settingsWindow = SettingsWindow(appState: appState, engineManager: engineManager)
 
     private let audioRecorder = AudioRecorder()
+    private var recordingStartTask: Task<Bool, Never>?
     private lazy var engineManager = EngineManager(appState: appState)
     private let glowOverlay = GlowOverlay()
     private let hotkeyManager = HotkeyManager()
@@ -116,8 +118,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleEscape() {
         guard appState.recordingState == .recording else { return }
         hotkeyManager.removeEscapeMonitor()
+        appState.recordingState = .processing
+        let starting = recordingStartTask
+        recordingStartTask = nil
+        starting?.cancel()
 
         Task {
+            _ = await starting?.value
             await audioRecorder.cancelRecording()
             appState.recordingState = .cancelled
             glowOverlay.show(state: .cancelled)
@@ -175,46 +182,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        Task {
+        recordingStartTask = Task { [weak self, audioRecorder] in
             do {
                 try await audioRecorder.startRecording(deviceID: deviceID) { [weak self] level in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.appState.recordingState == .recording else { return }
                         self.appState.audioLevel = Double(level)
                         self.glowOverlay.show(state: .recording, glowColor: self.appState.glowColor, audioLevel: CGFloat(level))
                     }
                 }
+                return true
+            } catch is CancellationError {
+                return false
             } catch {
-                NSLog("[AudioDebug] Recording start failed: %@", error as NSError)
-                appState.recordingState = .error
-                glowOverlay.show(state: .error)
-                NotificationService.shared.showError(message: error.localizedDescription)
-                hotkeyManager.removeEscapeMonitor()
-                scheduleTransientTimer(duration: 0.6)
+                if !Task.isCancelled { self?.showRecordingError(error) }
+                return false
             }
         }
     }
 
     private func stopAndTranscribe() {
         hotkeyManager.removeEscapeMonitor()
+        appState.recordingState = .processing
+        glowOverlay.show(state: .processing)
+        let starting = recordingStartTask
+        recordingStartTask = nil
 
         Task {
-            let samples = await audioRecorder.stopRecording()
-
-            guard let samples else {
-                appState.recordingState = .cancelled
-                glowOverlay.show(state: .cancelled)
-                NotificationService.shared.showSkipped()
-                scheduleTransientTimer(duration: 0.3)
-                return
-            }
-
-            appState.recordingState = .processing
-            glowOverlay.show(state: .processing)
-
+            guard await starting?.value == true else { return }
             do {
+                guard let samples = try await audioRecorder.stopRecording() else {
+                    showSkippedRecording()
+                    return
+                }
+
                 let rawText = try await engineManager.transcribe(audioSamples: samples)
                 let text = TextReplacements.shared.processText(rawText)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    showSkippedRecording()
+                    return
+                }
                 appState.recordingState = .done
                 appState.recentTranscription = text
                 TranscriptionHistory.shared.addEntry(text)
@@ -223,12 +230,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PasteService.pasteAtCursor(text, autoPasteEnabled: appState.autoPasteEnabled)
                 scheduleTransientTimer(duration: 0.6)
             } catch {
-                appState.recordingState = .error
-                glowOverlay.show(state: .error)
-                NotificationService.shared.showError(message: error.localizedDescription)
-                scheduleTransientTimer(duration: 0.6)
+                showRecordingError(error)
             }
         }
+    }
+
+    private func showSkippedRecording() {
+        appState.recordingState = .cancelled
+        glowOverlay.show(state: .cancelled)
+        NotificationService.shared.showSkipped()
+        scheduleTransientTimer(duration: 0.3)
+    }
+
+    private func showRecordingError(_ error: Error) {
+        NSLog("[AudioDebug] Recording failed: %@", error as NSError)
+        appState.recordingState = .error
+        glowOverlay.show(state: .error)
+        NotificationService.shared.showError(message: error.localizedDescription)
+        hotkeyManager.removeEscapeMonitor()
+        scheduleTransientTimer(duration: 0.6)
     }
 
     // MARK: - Transient Timer

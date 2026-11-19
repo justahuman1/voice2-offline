@@ -2,12 +2,15 @@ import AppKit
 import Speak2Kit
 import SwiftUI
 
+// Use the SwiftUI property wrapper on toolchains without SwiftUIMacros.
+private typealias ViewState<Value> = State<Value>
+
 struct HistoryView: View {
     var history: TranscriptionHistory = .shared
 
-    @State private var showClearAlert = false
-    @State private var deleteTargetID: UUID? = nil
-    @State private var copiedEntryID: UUID? = nil
+    @ViewState private var showClearAlert = false
+    @ViewState private var deleteTargetID: UUID? = nil
+    @ViewState private var copiedEntryID: UUID? = nil
 
     var body: some View {
         VStack {

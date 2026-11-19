@@ -2,6 +2,9 @@ import KeyboardShortcuts
 import Speak2Kit
 import SwiftUI
 
+// Use the SwiftUI property wrapper on toolchains without SwiftUIMacros.
+private typealias ViewState<Value> = State<Value>
+
 // MARK: - ShortcutRecorder (NSViewRepresentable wrapper)
 
 struct ShortcutRecorder: NSViewRepresentable {
@@ -20,7 +23,7 @@ struct SettingsView: View {
     var appState: AppState
     var engineManager: EngineManager
 
-    @State private var downloadedVersions: Set<ParakeetVersion> = []
+    @ViewState private var downloadedVersions: Set<ParakeetVersion> = []
 
     var body: some View {
         Form {

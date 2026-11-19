@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/3bbdbff9-a87c-42c9-9029-6540bf22ec9d
 
 ## Install
 
-Requires macOS 14+ on Apple Silicon, Swift 5.10+, and Xcode with Metal toolchain support.
+Requires macOS 14+ on Apple Silicon and Swift 5.10+ from Xcode or the Xcode Command Line Tools.
 
 Clone with the pinned Kokoro submodule:
 
@@ -31,21 +31,17 @@ For an existing clone, use `git submodule update --init --recursive` after check
 
 When upgrading from the earlier vendored PR snapshot, ignored build metadata can leave `Vendor/kokoro-swift` nonempty after pull. If Git refuses to initialize into that directory, move the leftover directory to a backup location and retry submodule initialization; do not force-delete local dependency edits.
 
-Run setup once to install Xcode's Metal Toolchain and perform the slow initial build:
-
-```bash
-./run.sh setup
-```
-
-Then build and launch with:
+Build and launch with:
 
 ```bash
 ./run.sh
 ```
 
-Normal runs and setup build the optimized **Release** configuration. Kokoro's Swift inference/MLX graph-building work should not be benchmarked in an unoptimized Debug build. To build and launch Debug explicitly, use `./run.sh debug`. The first Release build after switching configurations can take longer; subsequent builds are incremental. The launcher prints its configuration so timing comparisons are unambiguous.
+The launcher builds an optimized **Release** binary when the sources, pinned dependencies, or toolchain change. If the existing build is current, it launches it immediately. Use `./run.sh debug` for an explicit Debug build.
 
-MLX's Metal shaders must be compiled by Xcode; a plain `swift build` can compile Speak2 but will fail when Kokoro runs. Setup downloads Apple's Metal Toolchain and prebuilds the dependencies.
+The launcher uses Xcode when its Metal toolchain is available. With Command Line Tools alone, it builds with SwiftPM and downloads the matching official MLX Metal library. The wheel is checksum-verified and cached under `.build/`. This path works without signing in to an Apple Account.
+
+For a build without launching, run `./run.sh setup`. With full Xcode installed, this also downloads the Metal toolchain if it is missing.
 
 On first run, grant **Accessibility** and **Microphone** permission to the terminal app you use (System Settings > Privacy & Security).
 
