@@ -34,7 +34,7 @@ Idle → Recording → Processing → Done/Error → Idle
 Key components:
 - `AppDelegate` — owns status item, state machine, wires everything
 - `AppState` — `@Observable` shared state
-- `AudioRecorder` — Swift actor, AVAudioEngine, resamples to 16kHz
+- `AudioRecorder` — Swift actor in `Speak2Kit`, AUHAL input capture + `AVAudioConverter` resample to 16kHz
 - `EngineManager` / `ParakeetEngine` — FluidAudio transcription
 - `PasteService` — clipboard + CGEvent Cmd+V
 - `GlowOverlay` — borderless window, bottom-edge color bar
@@ -58,10 +58,10 @@ Key components:
 - For development: grant Accessibility to Terminal.app, run via `swift run`.
 - `AXIsProcessTrustedWithOptions` with prompt option triggers the system dialog.
 
-### Audio Recording
-- `inputNode.removeTap(onBus: 0)` MUST come before `audioEngine.stop()` — tap callback can fire after stop if reversed.
-- Create fresh `AVAudioEngine()` each recording session to avoid stale state.
-- Resample from device rate to 16kHz via stride (Parakeet requirement).
+### Audio Recording (AUHAL)
+- On AUHAL (`kAudioUnitSubType_HALOutput`), bus `1` `kAudioUnitScope_Input` holds the hardware device stream format (e.g. 48 kHz), while `kAudioUnitScope_Output` is the client format (defaults to 44.1 kHz before init). Always read the hardware sample rate from `kAudioUnitScope_Input` on element `1` and match `kAudioUnitScope_Output` to that sample rate — mismatched rates cause `AudioUnitRender` to fail on every callback with `-10863` (`kAudioUnitErr_CannotDoInCurrentContext`).
+- Ensure `kAudioUnitProperty_MaximumFramesPerSlice` is at least `kAudioDevicePropertyBufferFrameSize` before initializing AUHAL to avoid `-10874` (`kAudioUnitErr_TooManyFramesToProcess`) on large-buffer devices.
+- Convert from hardware sample rate to 16 kHz via `AVAudioConverter` (Parakeet requirement).
 
 ### Storage
 - Uses `~/Library/Application Support/Speak2/` — not `~/Documents/` (avoids macOS Documents permission prompt).

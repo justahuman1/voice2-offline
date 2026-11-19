@@ -18,6 +18,7 @@ private final class AUHALCaptureContext: @unchecked Sendable {
 
     private let diagnosticLock = NSLock()
     private var loggedFirstBuffer = false
+    private var loggedFirstRenderError = false
 
     init(
         audioUnit: AudioUnit,
@@ -43,14 +44,15 @@ private final class AUHALCaptureContext: @unchecked Sendable {
         guard let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return kAudio_ParamError }
         input.frameLength = frameCount
         let status = AudioUnitRender(audioUnit, flags, timestamp, 1, frameCount, input.mutableAudioBufferList)
-        guard status == noErr else { return status }
-
-        diagnosticLock.lock()
-        if !loggedFirstBuffer {
-            loggedFirstBuffer = true
-            NSLog("[AudioDebug] First AUHAL buffer: sampleRate=%.0f channels=%u frames=%u", inputFormat.sampleRate, inputFormat.channelCount, frameCount)
+        guard status == noErr else {
+            diagnosticLock.lock()
+            if !loggedFirstRenderError {
+                loggedFirstRenderError = true
+                NSLog("[AudioDebug] AUHAL render failed: OSStatus=%d frames=%u", status, frameCount)
+            }
+            diagnosticLock.unlock()
+            return status
         }
-        diagnosticLock.unlock()
 
         guard let channel = input.floatChannelData?[0], frameCount > 0 else { return noErr }
         var sumSquares: Float = 0
@@ -60,6 +62,14 @@ private final class AUHALCaptureContext: @unchecked Sendable {
         }
         let rms = sqrt(sumSquares / Float(frameCount))
         let db = rms > 0 ? 20 * log10(rms) : -160
+
+        diagnosticLock.lock()
+        if !loggedFirstBuffer {
+            loggedFirstBuffer = true
+            NSLog("[AudioDebug] First AUHAL buffer: sampleRate=%.0f channels=%u frames=%u rmsDB=%.1f", inputFormat.sampleRate, inputFormat.channelCount, frameCount, db)
+        }
+        diagnosticLock.unlock()
+
         levelUpdate(max(0, min(1, (db - silenceThresholdDB) / 35)))
 
         let capacity = AVAudioFrameCount(ceil(Double(frameCount) * outputFormat.sampleRate / inputFormat.sampleRate)) + 8
@@ -86,7 +96,7 @@ private final class AUHALCaptureContext: @unchecked Sendable {
     }
 }
 
-actor AudioRecorder {
+public actor AudioRecorder {
     private let targetSampleRate: Double = 16_000
     private let maxBufferSamples = 4_800_000
     private let silenceThresholdDB: Float = -55.0
@@ -122,7 +132,9 @@ actor AudioRecorder {
     private let audioBuffer = AudioBuffer()
     nonisolated(unsafe) var onLevelUpdate: (@Sendable (Float) -> Void)?
 
-    func startRecording(deviceID requestedDeviceID: AudioDeviceID?, onLevelUpdate: @Sendable @escaping (Float) -> Void) throws {
+    public init() {}
+
+    public func startRecording(deviceID requestedDeviceID: AudioDeviceID?, onLevelUpdate: @Sendable @escaping (Float) -> Void) throws {
         guard !isRecording else { return }
         audioBuffer.clear()
         self.onLevelUpdate = onLevelUpdate
@@ -153,8 +165,27 @@ actor AudioRecorder {
 
             var hardwareFormat = AudioStreamBasicDescription()
             var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-            try check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &hardwareFormat, &formatSize), "read input format")
+            // Bus 1 Scope_Input holds the hardware stream format; Scope_Output defaults to 44.1 kHz
+            // before initialization and causes AudioUnitRender to fail with -10863 on 48 kHz devices.
+            try check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardwareFormat, &formatSize), "read input format")
             guard hardwareFormat.mSampleRate > 0 else { throw audioError(kAudio_ParamError, "input device has no valid sample rate") }
+
+            var bufferFrameSize: UInt32 = 0
+            var bufferFrameSizeBytes = UInt32(MemoryLayout<UInt32>.size)
+            var bufferAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyBufferFrameSize,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyData(selectedDeviceID, &bufferAddress, 0, nil, &bufferFrameSizeBytes, &bufferFrameSize) == noErr {
+                var maxFrames: UInt32 = 0
+                var maxFramesSize = UInt32(MemoryLayout<UInt32>.size)
+                if AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &maxFramesSize) == noErr,
+                   bufferFrameSize > maxFrames {
+                    var updatedMaxFrames = bufferFrameSize
+                    try check(AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &updatedMaxFrames, UInt32(MemoryLayout.size(ofValue: updatedMaxFrames))), "set AUHAL max frames per slice")
+                }
+            }
 
             guard let inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: hardwareFormat.mSampleRate, channels: 1, interleaved: false),
                   let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate, channels: 1, interleaved: false) else {
@@ -169,11 +200,11 @@ actor AudioRecorder {
             var callback = AURenderCallbackStruct(inputProc: auhalInputCallback, inputProcRefCon: Unmanaged.passUnretained(context).toOpaque())
             try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &callback, UInt32(MemoryLayout.size(ofValue: callback))), "set AUHAL callback")
             try check(AudioUnitInitialize(unit), "initialize AUHAL")
+            self.audioUnit = unit
+            self.captureContext = context
             try check(AudioOutputUnitStart(unit), "start AUHAL")
 
-            NSLog("[AudioDebug] AUHAL started: requestedID=%@ currentDevice=%u hardwareRate=%.0f targetRate=%.0f", requestedDeviceID.map(String.init) ?? "default", selectedDeviceID, hardwareFormat.mSampleRate, targetSampleRate)
-            self.audioUnit = unit
-            captureContext = context
+            NSLog("[AudioDebug] AUHAL started: requestedID=%@ currentDevice=%u hardwareRate=%.0f hwChannels=%u targetRate=%.0f", requestedDeviceID.map(String.init) ?? "default", selectedDeviceID, hardwareFormat.mSampleRate, hardwareFormat.mChannelsPerFrame, targetSampleRate)
             isRecording = true
         } catch {
             if let unit {
@@ -181,23 +212,29 @@ actor AudioRecorder {
                 AudioUnitUninitialize(unit)
                 AudioComponentInstanceDispose(unit)
             }
+            self.audioUnit = nil
+            self.captureContext = nil
             self.onLevelUpdate = nil
             audioBuffer.clear()
             throw error
         }
     }
 
-    func stopRecording() -> [Float]? {
+    public func stopRecording() -> [Float]? {
         disposeCapture()
         let samples = audioBuffer.samples
         audioBuffer.clear()
 
         let duration = Double(samples.count) / targetSampleRate
-        guard duration >= minRecordingDuration else { return nil }
+        guard duration >= minRecordingDuration else {
+            NSLog("[AudioDebug] AUHAL stopped (too short): samples=%d duration=%.2fs", samples.count, duration)
+            return nil
+        }
         var sumSquares: Float = 0
         for sample in samples { sumSquares += sample * sample }
         let rms = sqrt(sumSquares / Float(samples.count))
         let db = rms > 0 ? 20 * log10(rms) : -160
+        NSLog("[AudioDebug] AUHAL stopped: samples=%d duration=%.2fs rmsDB=%.1f", samples.count, duration, db)
         guard db >= silenceThresholdDB else { return nil }
         if duration < shortAudioThreshold {
             return samples + [Float](repeating: 0, count: Int(silencePaddingDuration * targetSampleRate))
@@ -205,7 +242,7 @@ actor AudioRecorder {
         return samples
     }
 
-    func cancelRecording() {
+    public func cancelRecording() {
         disposeCapture()
         audioBuffer.clear()
     }

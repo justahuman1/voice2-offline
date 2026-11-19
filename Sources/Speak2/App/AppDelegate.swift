@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreAudio
+import Speak2Kit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
